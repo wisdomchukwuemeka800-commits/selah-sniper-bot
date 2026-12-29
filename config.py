@@ -42,3 +42,5 @@ FREEAI_API_KEY = require_env("FREEAI_API_KEY")
 
 ENGINE_B_URL = os.getenv("ENGINE_B_URL", "").strip()
 PORT = int(os.getenv("PORT", "33385").strip())
+SYSTEM_NAME = os.getenv("SYSTEM_NAME", "Selah Sniper Bot")
+FREEAI_BASE_URL = os.getenv("FREEAI_BASE_URL", "https://www.freeai.com/api/v1")
