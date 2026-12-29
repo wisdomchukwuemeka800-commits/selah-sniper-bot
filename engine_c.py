@@ -144,15 +144,32 @@ async def score_narrative(ca: str, context_text: str) -> Dict[str, Any]:
                 }
             r.raise_for_status()
 
-            data = r.json()
+            try:
+                data = r.json()
+            except Exception:
+                if attempt < 2:
+                    await asyncio.sleep(1.5)
+                    continue
+                return {
+                    **default_fail,
+                    "error": "invalid_json_response",
+                    "raw_analysis": (r.text or "")[:500],
+                    "source": "freeai",
+                }
+
+            if not isinstance(data, dict):
+                data = {}
+
             choices = data.get("choices") or []
             msg = (choices[0].get("message") if choices and isinstance(choices[0], dict) else None) or {}
             raw = str(msg.get("content") or "")
             parsed = _extract_json_dict(raw)
 
+            model_used = str(data.get("model") or "auto/chat:free").strip() or "auto/chat:free"
+
             result = {
                 "ca": ca,
-                "model_used": data.get("model", "auto/chat:free"),
+                "model_used": model_used,
                 "narrative": str(parsed.get("narrative") or "unknown").strip() or "unknown",
                 "velocity_score": _clamp_score(parsed.get("velocity_score"), default=0),
                 "is_cto": _parse_bool(parsed.get("is_cto", False)),
