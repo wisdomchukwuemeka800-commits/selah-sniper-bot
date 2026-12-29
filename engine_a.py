@@ -11,7 +11,8 @@ import engine_d
 import engine_e
 import engine_f
 
-SOLANA_CA_RE = re.compile(r"\b[1-9A-HJ-NP-Za-km-z]{32,44}\b")
+# Matches 32-44 char base58 Solana addresses even inside URLs or glued to punctuation
+SOLANA_CA_RE = re.compile(r"(?<![1-9A-HJ-NP-Za-km-z])[1-9A-HJ-NP-Za-km-z]{32,44}(?![1-9A-HJ-NP-Za-km-z])")
 SYSTEM_PROGRAMS = {
     "11111111111111111111111111111111",
     "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
@@ -40,6 +41,7 @@ async def _run_downstream_pipeline(
     engine_b_result: dict,
     message_id: int,
 ) -> None:
+    print(f"[{config.SYSTEM_NAME} | Pipeline] START msg={message_id} ca={ca[:8]}...")
     try:
         c_res = await engine_c.score_narrative(ca, text)
         d_res = await engine_d.inspect_wallets(ca)
@@ -55,12 +57,12 @@ async def _run_downstream_pipeline(
         }
         f_res = await engine_f.dispatch_alert(alert)
         print(
-            f"[{config.SYSTEM_NAME} | Pipeline] msg={message_id} ca={ca[:8]}... "
+            f"[{config.SYSTEM_NAME} | Pipeline] DONE msg={message_id} ca={ca[:8]}... "
             f"vel={c_res.get('velocity_score', 0)} cto={c_res.get('is_cto', False)} "
             f"score={e_res.get('conviction_score', 0)} dispatched={f_res.get('dispatched', False)}"
         )
     except Exception as exc:
-        print(f"[{config.SYSTEM_NAME} | Pipeline] msg={message_id} error: {exc}")
+        print(f"[{config.SYSTEM_NAME} | Pipeline] ERROR msg={message_id}: {exc}")
 
 
 async def run_engine_a():
@@ -127,8 +129,18 @@ async def run_engine_a():
                 print(f"[{config.SYSTEM_NAME} | Engine A] Ingest error: {exc}")
                 return
 
-            ca = b_summary.get("ca") or extract_solana_ca(text)
+            # Also check message entities/URLs in case the CA is inside a hidden hyperlink
+            extra_urls = ""
+            if getattr(event.message, "entities", None):
+                for ent in event.message.entities:
+                    url = getattr(ent, "url", None)
+                    if url:
+                        extra_urls += f" {url}"
+
+            ca = b_summary.get("ca") or extract_solana_ca(text + extra_urls)
             if not ca:
+                preview = text.replace("\n", " ")[:60]
+                print(f"[{config.SYSTEM_NAME} | Engine A] msg={event.id} skipped (no CA found) | preview='{preview}'")
                 return
 
             dedupe_key = f"{ca}:{event.id}"
