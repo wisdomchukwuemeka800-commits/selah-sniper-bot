@@ -1,9 +1,12 @@
 import asyncio
 import re
 from collections import deque
+from typing import Optional
+
 import httpx
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
+
 import config
 import engine_b
 import engine_c
@@ -12,7 +15,9 @@ import engine_e
 import engine_f
 
 # Matches 32-44 char base58 Solana addresses even inside URLs or glued to punctuation
-SOLANA_CA_RE = re.compile(r"(?<![1-9A-HJ-NP-Za-km-z])[1-9A-HJ-NP-Za-km-z]{32,44}(?![1-9A-HJ-NP-Za-km-z])")
+SOLANA_CA_RE = re.compile(
+    r"(?<![1-9A-HJ-NP-Za-km-z])[1-9A-HJ-NP-Za-km-z]{32,44}(?![1-9A-HJ-NP-Za-km-z])"
+)
 SYSTEM_PROGRAMS = {
     "11111111111111111111111111111111",
     "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
@@ -22,17 +27,28 @@ SYSTEM_PROGRAMS = {
 
 
 def parse_chat_target(raw: str):
-    raw = raw.strip()
+    raw = (raw or "").strip()
     if raw.lstrip("-").isdigit():
         return int(raw)
     return raw
 
 
-def extract_solana_ca(text: str) -> str | None:
+def extract_solana_ca(text: str) -> Optional[str]:
     for match in SOLANA_CA_RE.findall(text or ""):
         if match not in SYSTEM_PROGRAMS:
             return match
     return None
+
+
+def _extract_extra_urls(event) -> str:
+    urls = []
+    msg = getattr(event, "message", None)
+    entities = getattr(msg, "entities", None) or []
+    for ent in entities:
+        url = getattr(ent, "url", None)
+        if url:
+            urls.append(str(url))
+    return " ".join(urls)
 
 
 async def _run_downstream_pipeline(
@@ -56,16 +72,26 @@ async def _run_downstream_pipeline(
             "engine_e": e_res,
         }
         f_res = await engine_f.dispatch_alert(alert)
+
+        rug_risk = c_res.get("rugger_risk", "?")
+        c_err = c_res.get("error")
+        err_tag = f" c_err={c_err}" if c_err else ""
+        note = str(c_res.get("experience_note") or "").strip().replace("\n", " ")[:70]
+        note_tag = f" note='{note}'" if note else ""
+
         print(
             f"[{config.SYSTEM_NAME} | Pipeline] DONE msg={message_id} ca={ca[:8]}... "
             f"vel={c_res.get('velocity_score', 0)} cto={c_res.get('is_cto', False)} "
-            f"score={e_res.get('conviction_score', 0)} dispatched={f_res.get('dispatched', False)}"
+            f"rug={rug_risk} score={e_res.get('conviction_score', 0)} "
+            f"dispatched={f_res.get('dispatched', False)}{err_tag}{note_tag}"
         )
     except Exception as exc:
-        print(f"[{config.SYSTEM_NAME} | Pipeline] ERROR msg={message_id}: {exc}")
+        err_name = type(exc).__name__
+        detail = repr(exc) if str(exc) or repr(exc) else err_name
+        print(f"[{config.SYSTEM_NAME} | Pipeline] ERROR msg={message_id} ({err_name}): {detail}")
 
 
-async def run_engine_a():
+async def run_engine_a() -> None:
     target = parse_chat_target(config.TRENDING_CHAT)
     client = TelegramClient(
         StringSession(config.TG_SESSION_STRING),
@@ -78,23 +104,31 @@ async def run_engine_a():
     title = getattr(entity, "title", None) or getattr(entity, "username", str(target))
     print(f"[{config.SYSTEM_NAME} | Engine A] Listening to 1 chat(s): [{title}]")
 
-    base_url = (config.ENGINE_B_URL or "").strip().rstrip("/")
+    base_url = (getattr(config, "ENGINE_B_URL", "") or "").strip().rstrip("/")
     use_http = bool(base_url)
     ingest_url = f"{base_url}/ingest/trending" if use_http else ""
 
     seen_recent = deque(maxlen=500)
     seen_set = set()
+    pipeline_sem = asyncio.Semaphore(1)
+    inflight_tasks = set()
+
+    async def _enqueue_pipeline(ca: str, text: str, b_payload: dict, message_id: int) -> None:
+        async with pipeline_sem:
+            await _run_downstream_pipeline(ca, text, b_payload, message_id)
 
     async with httpx.AsyncClient(timeout=15.0) as http:
         @client.on(events.NewMessage(chats=entity))
         async def on_new_message(event):
             text = (event.raw_text or "").strip()
-            if not text:
+            extra_urls = _extract_extra_urls(event)
+            combined_text = f"{text}\n{extra_urls}".strip() if extra_urls else text
+            if not combined_text:
                 return
 
             payload = engine_b.TrendingPayload(
                 chat=str(title),
-                text=text,
+                text=combined_text,
                 message_id=event.id,
             )
 
@@ -112,7 +146,10 @@ async def run_engine_a():
                                 b_summary["tracked"] = bool(data.get("tracked", ok))
                         except Exception:
                             pass
-                    print(f"[{config.SYSTEM_NAME} | Engine A] Forwarded msg={event.id} -> HTTP {resp.status_code}")
+                    print(
+                        f"[{config.SYSTEM_NAME} | Engine A] Forwarded msg={event.id} "
+                        f"-> HTTP {resp.status_code}"
+                    )
                 else:
                     res = await engine_b.process_trending(payload)
                     if isinstance(res, dict):
@@ -124,23 +161,22 @@ async def run_engine_a():
                         }
                     else:
                         b_summary = {"ca": None, "passed_b": True, "tracked": True}
-                    print(f"[{config.SYSTEM_NAME} | Engine A] Ingested msg={event.id} -> tracked={b_summary['tracked']}")
+                    print(
+                        f"[{config.SYSTEM_NAME} | Engine A] Ingested msg={event.id} "
+                        f"-> tracked={b_summary['tracked']}"
+                    )
             except Exception as exc:
-                print(f"[{config.SYSTEM_NAME} | Engine A] Ingest error: {exc}")
+                err_name = type(exc).__name__
+                print(f"[{config.SYSTEM_NAME} | Engine A] Ingest error ({err_name}): {exc!r}")
                 return
 
-            # Also check message entities/URLs in case the CA is inside a hidden hyperlink
-            extra_urls = ""
-            if getattr(event.message, "entities", None):
-                for ent in event.message.entities:
-                    url = getattr(ent, "url", None)
-                    if url:
-                        extra_urls += f" {url}"
-
-            ca = b_summary.get("ca") or extract_solana_ca(text + extra_urls)
+            ca = b_summary.get("ca") or extract_solana_ca(combined_text)
             if not ca:
-                preview = text.replace("\n", " ")[:60]
-                print(f"[{config.SYSTEM_NAME} | Engine A] msg={event.id} skipped (no CA found) | preview='{preview}'")
+                preview = combined_text.replace("\n", " ")[:60]
+                print(
+                    f"[{config.SYSTEM_NAME} | Engine A] msg={event.id} skipped (no CA found) "
+                    f"| preview='{preview}'"
+                )
                 return
 
             dedupe_key = f"{ca}:{event.id}"
@@ -157,11 +193,16 @@ async def run_engine_a():
                 "passed_b": bool(b_summary.get("passed_b", True)),
                 "tracked": bool(b_summary.get("tracked", True)),
             }
-            asyncio.create_task(_run_downstream_pipeline(ca, text, b_payload, event.id))
+
+            task = asyncio.create_task(_enqueue_pipeline(ca, combined_text, b_payload, event.id))
+            inflight_tasks.add(task)
+            task.add_done_callback(inflight_tasks.discard)
 
         try:
             await client.run_until_disconnected()
         finally:
+            if inflight_tasks:
+                await asyncio.gather(*inflight_tasks, return_exceptions=True)
             await client.disconnect()
 
 
