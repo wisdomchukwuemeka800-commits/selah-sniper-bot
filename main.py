@@ -466,7 +466,10 @@ def compute_conviction(
     smart_buys = int(engine_d.get("smart_money_buys", 0) or 0)
     rug_risk = int(engine_c.get("rugger_risk", 50) or 50)
     rug_penalty = 20 if rug_risk >= 80 else (10 if rug_risk >= 60 else 0)
-    score = max(0, min(100, base + round(velocity * 0.35) + cto_bonus + min(smart_buys * 5, 15) - rug_penalty))
+    score = max(
+        0,
+        min(100, base + round(velocity * 0.35) + cto_bonus + min(smart_buys * 5, 15) - rug_penalty),
+    )
     return {
         "ca": engine_b.get("ca"),
         "conviction_score": score,
@@ -569,4 +572,4 @@ async def run_engine_a() -> None:
                 if use_http:
                     resp = await http.post(ingest_url, json=payload.model_dump())
                     ok = 200 <= resp.status_code < 300
-                    b_summary = {"ca": None, "passed_b": o
+                    b_summary = {"c
