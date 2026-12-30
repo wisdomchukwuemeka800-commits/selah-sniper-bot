@@ -1,12 +1,7 @@
-import asyncio
-import json
-import os
-import re
-import time
+import asyncio, json, os, re, time
 from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-
 import httpx
 from fastapi import FastAPI
 from pydantic import BaseModel
@@ -14,562 +9,209 @@ from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 import uvicorn
 
-# ==============================================================================
-# 1. CONFIG & ENV LOADER
-# ==============================================================================
 BASE_DIR = Path(__file__).resolve().parent
+MEMORY_PATH = BASE_DIR / "experience_memory.json"
+SOL_CA_RE = re.compile(r"(?<![1-9A-HJ-NP-Za-km-z])[1-9A-HJ-NP-Za-km-z]{32,44}(?![1-9A-HJ-NP-Za-km-z])")
+SYS_PROGS = {"11111111111111111111111111111111", "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"}
+FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", flags=re.I | re.M)
 
-
-def _load_local_env() -> None:
-    try:
-        from dotenv import load_dotenv  # type: ignore
-
-        load_dotenv()
-    except ImportError:
-        pass
-
-    env_path = BASE_DIR / ".env"
-    if not env_path.exists():
-        return
-
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = value
-
-
-_load_local_env()
-
-
-def _require_env(name: str) -> str:
-    value = os.getenv(name)
-    if value is None or not value.strip():
-        raise RuntimeError(f"Missing required env var: {name}")
-    return value.strip()
-
-
-def _get_float_env(name: str, default: float) -> float:
-    raw = os.getenv(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        return default
-
-
-def _get_int_env(name: str, default: int) -> int:
-    raw = os.getenv(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        return default
-
+def _env(k: str, d: str = "", req: bool = False) -> str:
+    v = os.getenv(k, d).strip()
+    if req and not v:
+        raise RuntimeError(f"Missing env: {k}")
+    return v
 
 class Config:
-    TG_API_ID: int = int(_require_env("TG_API_ID"))
-    TG_API_HASH: str = _require_env("TG_API_HASH")
-    TG_SESSION_STRING: str = _require_env("TG_SESSION_STRING")
-    TRENDING_CHAT: str = _require_env("TRENDING_CHAT")
-    FREEAI_API_KEY: str = _require_env("FREEAI_API_KEY")
+    TG_API_ID = int(_env("TG_API_ID", req=True))
+    TG_API_HASH = _env("TG_API_HASH", req=True)
+    TG_SESSION_STRING = _env("TG_SESSION_STRING", req=True)
+    TRENDING_CHAT = _env("TRENDING_CHAT", req=True)
+    FREEAI_API_KEY = _env("FREEAI_API_KEY", req=True)
+    FREEAI_BASE_URL = _env("FREEAI_BASE_URL", "https://www.freeai.com/api/v1").rstrip("/")
+    ENGINE_B_URL = _env("ENGINE_B_URL", "").rstrip("/")
+    PORT = int(_env("PORT", "33385") or "33385")
+    SYSTEM_NAME = _env("SYSTEM_NAME", "Selah Sniper Bot") or "Selah Sniper Bot"
+    MIN_LIQUIDITY_USD = float(_env("MIN_LIQUIDITY_USD", "5000") or "5000")
+    MIN_VOL_H1_USD = float(_env("MIN_VOL_H1_USD", "0") or "0")
+    SUPABASE_URL = _env("SUPABASE_URL", "").rstrip("/")
+    SUPABASE_KEY = _env("SUPABASE_KEY", "")
+    SUPABASE_TABLE = _env("SUPABASE_TABLE", "experience_memory")
 
-    ENGINE_B_URL: str = os.getenv("ENGINE_B_URL", "").strip()
-    PORT: int = _get_int_env("PORT", 33385)
-    SYSTEM_NAME: str = os.getenv("SYSTEM_NAME", "Selah Sniper Bot").strip() or "Selah Sniper Bot"
-    FREEAI_BASE_URL: str = (
-        os.getenv("FREEAI_BASE_URL", "https://www.freeai.com/api/v1").strip()
-        or "https://www.freeai.com/api/v1"
-    )
-    MIN_LIQUIDITY_USD: float = _get_float_env("MIN_LIQUIDITY_USD", 5000.0)
-    MIN_VOL_H1_USD: float = _get_float_env("MIN_VOL_H1_USD", 0.0)
+def _clamp(v: Any, d: int = 0) -> int:
+    try: return max(0, min(100, int(float(v))))
+    except Exception: return d
 
+def _bool(v: Any) -> bool:
+    return v if isinstance(v, bool) else str(v).strip().lower() in {"true", "1", "yes", "y"}
 
-# ==============================================================================
-# 2. EXPERIENCE MEMORY (ATOMIC JSON)
-# ==============================================================================
-MEMORY_PATH = BASE_DIR / "experience_memory.json"
-MAX_LESSONS = 60
-
+def _strs(v: Any) -> List[str]:
+    if isinstance(v, list): return [str(x).strip() for x in v if str(x).strip()][:5]
+    return [str(v).strip()] if isinstance(v, str) and v.strip() else []
 
 def load_lessons() -> List[Dict[str, Any]]:
-    if not MEMORY_PATH.exists():
-        return []
+    if not MEMORY_PATH.exists(): return []
     try:
         data = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
-        if isinstance(data, list):
-            return data[-MAX_LESSONS:]
-    except Exception:
-        pass
-    return []
+        return data[-60:] if isinstance(data, list) else []
+    except Exception: return []
 
-
-def format_lessons_for_prompt(limit: int = 8) -> str:
-    lessons = load_lessons()[-limit:]
-    if not lessons:
-        return "No prior lessons logged yet."
-
-    lines = []
-    for item in lessons:
-        ca_short = str(item.get("ca", ""))[:8]
-        narrative = item.get("narrative", "unknown")
-        rug_risk = item.get("rugger_risk", 50)
-        warnings = ", ".join(item.get("rug_warnings") or [])
-        note = str(item.get("experience_note") or "").strip()
-        line = f"- {ca_short} ({narrative}, rug_risk={rug_risk})"
-        if warnings:
-            line += f" [red flags: {warnings}]"
-        if note:
-            line += f": {note}"
-        lines.append(line)
-    return "\n".join(lines)
-
-
-def save_lesson(c_result: Dict[str, Any]) -> None:
-    if not isinstance(c_result, dict) or c_result.get("source") != "freeai":
-        return
-
-    note = str(c_result.get("experience_note") or "").strip()
-    warnings = c_result.get("rug_warnings") or []
-    if not note and not warnings:
-        return
-
-    lessons = load_lessons()
-    lessons.append(
-        {
-            "ts": int(time.time()),
-            "ca": str(c_result.get("ca") or ""),
-            "narrative": str(c_result.get("narrative") or "unknown"),
-            "velocity_score": int(c_result.get("velocity_score", 0) or 0),
-            "dev_score": int(c_result.get("dev_score", 0) or 0),
-            "rugger_risk": int(c_result.get("rugger_risk", 50) or 50),
-            "whale_signal": int(c_result.get("whale_signal", 0) or 0),
-            "rug_warnings": [str(w) for w in warnings][:5],
-            "experience_note": note[:220],
-        }
+def format_lessons(limit: int = 8) -> str:
+    rows = load_lessons()[-limit:]
+    if not rows: return "No prior lessons logged yet."
+    return "\n".join(
+        f"- {str(r.get('ca',''))[:8]} ({r.get('narrative','unknown')}, rug={r.get('rugger_risk',50)}): {r.get('experience_note','')}"
+        for r in rows
     )
-    lessons = lessons[-MAX_LESSONS:]
 
-    tmp_path = MEMORY_PATH.with_suffix(".tmp")
+async def _sync_supabase(row: Dict[str, Any]) -> None:
+    if not Config.SUPABASE_URL or not Config.SUPABASE_KEY: return
+    headers = {"apikey": Config.SUPABASE_KEY, "Authorization": f"Bearer {Config.SUPABASE_KEY}", "Content-Type": "application/json", "Prefer": "resolution=merge-duplicates"}
     try:
-        tmp_path.write_text(json.dumps(lessons, indent=2), encoding="utf-8")
-        os.replace(tmp_path, MEMORY_PATH)
-    except Exception:
-        pass
+        async with httpx.AsyncClient(timeout=8.0) as c:
+            await c.post(f"{Config.SUPABASE_URL}/rest/v1/{Config.SUPABASE_TABLE}", headers=headers, json=row)
+    except Exception: pass
 
-
-# ==============================================================================
-# 3. SHARED CONSTANTS & HELPERS
-# ==============================================================================
-SOL_CA_RE = re.compile(
-    r"(?<![1-9A-HJ-NP-Za-km-z])[1-9A-HJ-NP-Za-km-z]{32,44}(?![1-9A-HJ-NP-Za-km-z])"
-)
-SYSTEM_PROGRAMS = {
-    "11111111111111111111111111111111",
-    "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-    "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
-    "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
-}
-_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", flags=re.IGNORECASE | re.MULTILINE)
-_TRANSIENT_STATUS = {429, 500, 502, 503, 504}
-
-
-def extract_solana_ca(text: str) -> Optional[str]:
-    for match in SOL_CA_RE.findall(text or ""):
-        if match not in SYSTEM_PROGRAMS:
-            return match
-    return None
-
-
-def _extract_json_dict(raw_text: str) -> Dict[str, Any]:
-    if not raw_text:
-        return {}
-    cleaned = _FENCE_RE.sub("", raw_text.strip()).strip()
-    candidates = [cleaned]
-    start, end = cleaned.find("{"), cleaned.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        candidates.append(cleaned[start : end + 1])
-    for candidate in candidates:
-        try:
-            parsed = json.loads(candidate)
-            if isinstance(parsed, dict):
-                return parsed
-        except Exception:
-            continue
-    return {}
-
-
-def _clamp_score(value: Any, default: int = 0) -> int:
+async def save_lesson(res: Dict[str, Any]) -> None:
+    if res.get("source") != "freeai": return
+    note = str(res.get("experience_note") or "").strip()
+    warns = res.get("rug_warnings") or []
+    if not note and not warns: return
+    row = {"ts": int(time.time()), "ca": res.get("ca", ""), "narrative": res.get("narrative", "unknown"), "velocity_score": res.get("velocity_score", 0), "dev_score": res.get("dev_score", 0), "rugger_risk": res.get("rugger_risk", 50), "whale_signal": res.get("whale_signal", 0), "rug_warnings": warns[:5], "experience_note": note[:220]}
+    lessons = (load_lessons() + [row])[-60:]
+    tmp = MEMORY_PATH.with_suffix(".tmp")
     try:
-        return max(0, min(100, int(float(value))))
-    except (TypeError, ValueError):
-        return default
+        tmp.write_text(json.dumps(lessons, indent=2), encoding="utf-8")
+        os.replace(tmp, MEMORY_PATH)
+    except Exception: pass
+    await _sync_supabase(row)
 
-
-def _parse_bool(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return value != 0
-    if isinstance(value, str):
-        return value.strip().lower() in {"true", "1", "yes", "y"}
-    return False
-
-
-def _parse_str_list(value: Any) -> List[str]:
-    if isinstance(value, list):
-        return [str(x).strip() for x in value if str(x).strip()][:5]
-    if isinstance(value, str) and value.strip():
-        return [value.strip()]
-    return []
-
-
-# ==============================================================================
-# 4. ENGINE B (FASTAPI + DEXSCREENER VALIDATION)
-# ==============================================================================
 app = FastAPI(title=f"{Config.SYSTEM_NAME} - Engine B")
-
-STATE: Dict[str, Any] = {
-    "started_at": int(time.time()),
-    "engineA_tracked": 0,
-    "validated_tokens": {},
-    "last_ingest_at": None,
-}
-
+STATE: Dict[str, Any] = {"started_at": int(time.time()), "engineA_tracked": 0, "validated_tokens": {}, "last_ingest_at": None}
 
 class TrendingPayload(BaseModel):
     chat: str
     text: str
     message_id: Optional[int] = None
 
-
 @app.get("/health")
 def health():
-    return {
-        "status": "ok",
-        "system": Config.SYSTEM_NAME,
-        "mode": "live-only",
-        "engineA_tracked": STATE["engineA_tracked"],
-        "validated_count": len(STATE["validated_tokens"]),
-        "last_ingest_at": STATE["last_ingest_at"],
-    }
-
-
-async def fetch_dexscreener_solana(client: httpx.AsyncClient, ca: str) -> Optional[Dict[str, Any]]:
-    url = f"https://api.dexscreener.com/latest/dex/tokens/{ca}"
-    try:
-        r = await client.get(url)
-        if r.status_code != 200:
-            return None
-        data = r.json()
-    except Exception:
-        return None
-
-    if not isinstance(data, dict):
-        return None
-    pairs = [
-        p
-        for p in (data.get("pairs") or [])
-        if isinstance(p, dict) and p.get("chainId") == "solana"
-    ]
-    if not pairs:
-        return None
-    pairs.sort(
-        key=lambda p: float(((p.get("liquidity") or {}).get("usd")) or 0.0),
-        reverse=True,
-    )
-    return pairs[0]
-
+    return {"status": "ok", "system": Config.SYSTEM_NAME, "tracked": STATE["engineA_tracked"], "validated": len(STATE["validated_tokens"])}
 
 async def process_trending(payload: TrendingPayload) -> Dict[str, Any]:
     STATE["engineA_tracked"] += 1
     STATE["last_ingest_at"] = int(time.time())
-
-    cas = [
-        c
-        for c in dict.fromkeys(SOL_CA_RE.findall(payload.text or ""))
-        if c not in SYSTEM_PROGRAMS
-    ]
+    cas = [c for c in dict.fromkeys(SOL_CA_RE.findall(payload.text or "")) if c not in SYS_PROGS]
     results = []
-
     async with httpx.AsyncClient(timeout=10.0) as client:
         for ca in cas:
-            pair = await fetch_dexscreener_solana(client, ca)
+            pair = None
+            try:
+                r = await client.get(f"https://api.dexscreener.com/latest/dex/tokens/{ca}")
+                if r.status_code == 200:
+                    pairs = [p for p in (r.json().get("pairs") or []) if p.get("chainId") == "solana"]
+                    pairs.sort(key=lambda p: float(((p.get("liquidity") or {}).get("usd")) or 0.0), reverse=True)
+                    pair = pairs[0] if pairs else None
+            except Exception: pass
             liq = float((((pair or {}).get("liquidity") or {}).get("usd")) or 0.0)
-            vol_h1 = float((((pair or {}).get("volume") or {}).get("h1")) or 0.0)
-            dex_id = str((pair or {}).get("dexId") or "unknown")
-            passed = liq >= Config.MIN_LIQUIDITY_USD and vol_h1 >= Config.MIN_VOL_H1_USD
-
-            record = {
-                "ca": ca,
-                "dex": dex_id,
-                "liquidity_usd": liq,
-                "volume_h1_usd": vol_h1,
-                "passed_b": passed,
-                "updated_at": int(time.time()),
-            }
-            STATE["validated_tokens"][ca] = record
-            results.append(record)
-
-    if len(STATE["validated_tokens"]) > 2000:
-        for k in list(STATE["validated_tokens"].keys())[:-1000]:
-            STATE["validated_tokens"].pop(k, None)
-
-    primary_ca = results[0]["ca"] if results else None
-    any_passed = any(r["passed_b"] for r in results) if results else False
-
-    return {
-        "tracked": True,
-        "count": STATE["engineA_tracked"],
-        "ca": primary_ca,
-        "passed_b": any_passed,
-        "results": results,
-    }
-
+            vol = float((((pair or {}).get("volume") or {}).get("h1")) or 0.0)
+            rec = {"ca": ca, "dex": (pair or {}).get("dexId", "unknown"), "liquidity_usd": liq, "volume_h1_usd": vol, "passed_b": liq >= Config.MIN_LIQUIDITY_USD and vol >= Config.MIN_VOL_H1_USD, "updated_at": int(time.time())}
+            STATE["validated_tokens"][ca] = rec
+            results.append(rec)
+    return {"tracked": True, "ca": results[0]["ca"] if results else None, "passed_b": any(x["passed_b"] for x in results), "results": results}
 
 @app.post("/ingest/trending")
 async def ingest_trending(payload: TrendingPayload):
     return await process_trending(payload)
 
-
-# ==============================================================================
-# 5. ENGINES C, D, E, F
-# ==============================================================================
-async def score_narrative(ca: str, context_text: str) -> Dict[str, Any]:
-    base_url = Config.FREEAI_BASE_URL.rstrip("/")
-    default_fail = {
-        "ca": ca,
-        "model_used": "auto/chat:free",
-        "narrative": "unknown",
-        "velocity_score": 0,
-        "is_cto": False,
-        "dev_score": 0,
-        "rugger_risk": 50,
-        "whale_signal": 0,
-        "influencer_heat": 0,
-        "trader_score": 0,
-        "rug_warnings": [],
-        "experience_note": "",
-        "raw_analysis": "",
-    }
-    if not Config.FREEAI_API_KEY:
-        return {**default_fail, "source": "no_api_key"}
-
-    system_prompt = (
-        "You are an expert crypto analyst evaluating a Solana token from ALL angles: "
-        "Developer/Builder, Rugger, Whale, Influencer, and Trader. "
-        "Return compact JSON ONLY with these exact keys: "
-        "narrative (str), velocity_score (0-100 int), is_cto (bool), "
-        "dev_score (0-100 int), rugger_risk (0-100 int, higher=more rug risk), "
-        "whale_signal (0-100 int), influencer_heat (0-100 int), trader_score (0-100 int), "
-        "rug_warnings (list of short str red flags), experience_note (1-sentence lesson/pattern)."
-    )
-
-    try:
-        recent_memory = format_lessons_for_prompt(limit=8)
-    except Exception:
-        recent_memory = "No prior lessons logged yet."
-
-    headers = {
-        "Authorization": f"Bearer {Config.FREEAI_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    body = {
-        "model": "auto/chat:free",
-        "max_tokens": 450,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {
-                "role": "user",
-                "content": (
-                    f"Recent Experience Memory:\n{recent_memory}\n\n"
-                    f"New Signal -> CA: {ca}\nSignal Context: {(context_text or '')[:1200]}"
-                ),
-            },
-        ],
-    }
-
+async def score_narrative(ca: str, text: str) -> Dict[str, Any]:
+    fail = {"ca": ca, "model_used": "auto/chat:free", "narrative": "unknown", "velocity_score": 0, "is_cto": False, "dev_score": 0, "rugger_risk": 50, "whale_signal": 0, "influencer_heat": 0, "trader_score": 0, "rug_warnings": [], "experience_note": "", "source": "freeai"}
+    headers = {"Authorization": f"Bearer {Config.FREEAI_API_KEY}", "Content-Type": "application/json"}
+    body = {"model": "auto/chat:free", "max_tokens": 450, "messages": [{"role": "system", "content": "Return compact JSON only: narrative, velocity_score, is_cto, dev_score, rugger_risk, whale_signal, influencer_heat, trader_score, rug_warnings, experience_note."}, {"role": "user", "content": f"Memory:\n{format_lessons()}\n\nCA: {ca}\nContext: {(text or '')[:1200]}"}]}
     async with httpx.AsyncClient(timeout=25.0) as client:
         for attempt in range(3):
-            r = await client.post(f"{base_url}/chat/completions", headers=headers, json=body)
-            if r.status_code in _TRANSIENT_STATUS:
-                if attempt < 2:
-                    retry_after = float(r.headers.get("Retry-After", "2"))
-                    await asyncio.sleep(min(max(retry_after, 1.5), 15.0))
-                    continue
-                return {**default_fail, "error": f"http_{r.status_code}", "source": "freeai"}
+            r = await client.post(f"{Config.FREEAI_BASE_URL}/chat/completions", headers=headers, json=body)
+            if r.status_code in {429, 500, 502, 503, 504}:
+                if attempt < 2: await asyncio.sleep(min(max(float(r.headers.get("Retry-After", "2")), 1.5), 15.0)); continue
+                return {**fail, "error": f"http_{r.status_code}"}
             r.raise_for_status()
+            data = r.json() if isinstance(r.json(), dict) else {}
+            raw = str((((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or "")
+            cleaned = FENCE_RE.sub("", raw.strip()).strip()
+            s, e = cleaned.find("{"), cleaned.rfind("}")
+            parsed = {}
+            for cand in ([cleaned] + ([cleaned[s:e+1]] if s != -1 and e > s else [])):
+                try:
+                    obj = json.loads(cand)
+                    if isinstance(obj, dict): parsed = obj; break
+                except Exception: pass
+            out = {"ca": ca, "model_used": str(data.get("model") or "auto/chat:free"), "narrative": str(parsed.get("narrative") or "unknown"), "velocity_score": _clamp(parsed.get("velocity_score")), "is_cto": _bool(parsed.get("is_cto")), "dev_score": _clamp(parsed.get("dev_score")), "rugger_risk": _clamp(parsed.get("rugger_risk"), 50), "whale_signal": _clamp(parsed.get("whale_signal")), "influencer_heat": _clamp(parsed.get("influencer_heat")), "trader_score": _clamp(parsed.get("trader_score")), "rug_warnings": _strs(parsed.get("rug_warnings")), "experience_note": str(parsed.get("experience_note") or "").strip(), "source": "freeai"}
+            await save_lesson(out)
+            return out
+    return {**fail, "error": "rate_limited_429"}
 
-            try:
-                data = r.json()
-            except Exception:
-                if attempt < 2:
-                    await asyncio.sleep(1.5)
-                    continue
-                return {
-                    **default_fail,
-                    "error": "invalid_json_response",
-                    "raw_analysis": (r.text or "")[:500],
-                    "source": "freeai",
-                }
-
-            if not isinstance(data, dict):
-                data = {}
-            choices = data.get("choices") or []
-            msg = (choices[0].get("message") if choices and isinstance(choices[0], dict) else None) or {}
-            raw = str(msg.get("content") or "")
-            parsed = _extract_json_dict(raw)
-
-            result = {
-                "ca": ca,
-                "model_used": str(data.get("model") or "auto/chat:free").strip() or "auto/chat:free",
-                "narrative": str(parsed.get("narrative") or "unknown").strip() or "unknown",
-                "velocity_score": _clamp_score(parsed.get("velocity_score"), default=0),
-                "is_cto": _parse_bool(parsed.get("is_cto", False)),
-                "dev_score": _clamp_score(parsed.get("dev_score"), default=0),
-                "rugger_risk": _clamp_score(parsed.get("rugger_risk"), default=50),
-                "whale_signal": _clamp_score(parsed.get("whale_signal"), default=0),
-                "influencer_heat": _clamp_score(parsed.get("influencer_heat"), default=0),
-                "trader_score": _clamp_score(parsed.get("trader_score"), default=0),
-                "rug_warnings": _parse_str_list(parsed.get("rug_warnings")),
-                "experience_note": str(parsed.get("experience_note") or "").strip(),
-                "raw_analysis": raw,
-                "source": "freeai",
-            }
-            try:
-                save_lesson(result)
-            except Exception:
-                pass
-            return result
-
-    return {**default_fail, "error": "rate_limited_429", "source": "freeai"}
-
-
-async def inspect_wallets(ca: str) -> Dict[str, Any]:
-    return {"ca": ca, "smart_money_buys": 0, "cluster_risk": "unverified", "source": "stub"}
-
-
-def compute_conviction(
-    engine_b: Dict[str, Any],
-    engine_c: Dict[str, Any],
-    engine_d: Dict[str, Any],
-) -> Dict[str, Any]:
-    base = 50 if engine_b.get("passed_b") else 10
-    velocity = int(engine_c.get("velocity_score", 0) or 0)
-    cto_bonus = 10 if engine_c.get("is_cto") else 0
-    smart_buys = int(engine_d.get("smart_money_buys", 0) or 0)
-    rug_risk = int(engine_c.get("rugger_risk", 50) or 50)
-    rug_penalty = 20 if rug_risk >= 80 else (10 if rug_risk >= 60 else 0)
-    score = max(
-        0,
-        min(100, base + round(velocity * 0.35) + cto_bonus + min(smart_buys * 5, 15) - rug_penalty),
-    )
-    return {
-        "ca": engine_b.get("ca"),
-        "conviction_score": score,
-        "narrative": engine_c.get("narrative", "unknown"),
-        "rugger_risk": rug_risk,
-        "calibration_source": "b+c+d+rug",
-    }
-
-
-async def dispatch_alert(alert: Dict[str, Any]) -> Dict[str, Any]:
-    return {"dispatched": False, "reason": "stub", "ca": alert.get("ca")}
-
-
-# ==============================================================================
-# 6. ENGINE A (TELETHON LISTENER + PIPELINE)
-# ==============================================================================
-def _parse_chat_target(raw: str):
-    raw = (raw or "").strip()
-    return int(raw) if raw.lstrip("-").isdigit() else raw
-
-
-def _extract_extra_urls(event) -> str:
-    msg = getattr(event, "message", None)
-    entities = getattr(msg, "entities", None) or []
-    return " ".join(str(getattr(ent, "url")) for ent in entities if getattr(ent, "url", None))
-
-
-async def _run_downstream_pipeline(ca: str, text: str, engine_b_result: dict, message_id: int) -> None:
-    print(f"[{Config.SYSTEM_NAME} | Pipeline] START msg={message_id} ca={ca[:8]}...")
-    try:
-        c_res = await score_narrative(ca, text)
-        d_res = await inspect_wallets(ca)
-        e_res = compute_conviction(engine_b_result, c_res, d_res)
-        alert = {
-            "ca": ca,
-            "message_id": message_id,
-            "engine_b": engine_b_result,
-            "engine_c": c_res,
-            "engine_d": d_res,
-            "engine_e": e_res,
-        }
-        f_res = await dispatch_alert(alert)
-
-        rug_risk = c_res.get("rugger_risk", "?")
-        c_err = c_res.get("error")
-        err_tag = f" c_err={c_err}" if c_err else ""
-        note = str(c_res.get("experience_note") or "").strip().replace("\n", " ")[:70]
-        note_tag = f" note='{note}'" if note else ""
-
-        print(
-            f"[{Config.SYSTEM_NAME} | Pipeline] DONE msg={message_id} ca={ca[:8]}... "
-            f"vel={c_res.get('velocity_score', 0)} cto={c_res.get('is_cto', False)} "
-            f"rug={rug_risk} score={e_res.get('conviction_score', 0)} "
-            f"dispatched={f_res.get('dispatched', False)}{err_tag}{note_tag}"
-        )
-    except Exception as exc:
-        err_name = type(exc).__name__
-        detail = repr(exc) if str(exc) or repr(exc) else err_name
-        print(f"[{Config.SYSTEM_NAME} | Pipeline] ERROR msg={message_id} ({err_name}): {detail}")
-
+def compute_conviction(b: Dict[str, Any], c: Dict[str, Any]) -> Dict[str, Any]:
+    rug = int(c.get("rugger_risk", 50) or 50)
+    pen = 20 if rug >= 80 else (10 if rug >= 60 else 0)
+    score = max(0, min(100, (50 if b.get("passed_b") else 10) + round(int(c.get("velocity_score", 0) or 0) * 0.35) + (10 if c.get("is_cto") else 0) - pen))
+    return {"ca": b.get("ca"), "conviction_score": score, "narrative": c.get("narrative", "unknown"), "rugger_risk": rug}
 
 async def run_engine_a() -> None:
-    target = _parse_chat_target(Config.TRENDING_CHAT)
-    client = TelegramClient(
-        StringSession(Config.TG_SESSION_STRING),
-        Config.TG_API_ID,
-        Config.TG_API_HASH,
-    )
+    target = int(Config.TRENDING_CHAT) if Config.TRENDING_CHAT.lstrip("-").isdigit() else Config.TRENDING_CHAT
+    client = TelegramClient(StringSession(Config.TG_SESSION_STRING), Config.TG_API_ID, Config.TG_API_HASH)
     await client.start()
     entity = await client.get_entity(target)
     title = getattr(entity, "title", None) or getattr(entity, "username", str(target))
     print(f"[{Config.SYSTEM_NAME} | Engine A] Listening to 1 chat(s): [{title}]")
+    seen_q, seen_s, sem, tasks = deque(maxlen=500), set(), asyncio.Semaphore(1), set()
 
-    base_url = Config.ENGINE_B_URL.rstrip("/")
-    use_http = bool(base_url)
-    ingest_url = f"{base_url}/ingest/trending" if use_http else ""
-
-    seen_recent = deque(maxlen=500)
-    seen_set = set()
-    pipeline_sem = asyncio.Semaphore(1)
-    inflight_tasks = set()
-
-    async def _enqueue_pipeline(ca: str, text: str, b_payload: dict, message_id: int) -> None:
-        async with pipeline_sem:
-            await _run_downstream_pipeline(ca, text, b_payload, message_id)
+    async def pipeline(ca: str, text: str, b_res: Dict[str, Any], msg_id: int) -> None:
+        async with sem:
+            print(f"[{Config.SYSTEM_NAME} | Pipeline] START msg={msg_id} ca={ca[:8]}...")
+            try:
+                c_res = await score_narrative(ca, text)
+                e_res = compute_conviction(b_res, c_res)
+                print(f"[{Config.SYSTEM_NAME} | Pipeline] DONE msg={msg_id} ca={ca[:8]}... vel={c_res.get('velocity_score',0)} rug={c_res.get('rugger_risk','?')} score={e_res['conviction_score']} note='{str(c_res.get('experience_note',''))[:70]}'")
+            except Exception as exc:
+                print(f"[{Config.SYSTEM_NAME} | Pipeline] ERROR msg={msg_id} ({type(exc).__name__}): {exc!r}")
 
     async with httpx.AsyncClient(timeout=15.0) as http:
         @client.on(events.NewMessage(chats=entity))
-        async def on_new_message(event):
-            text = (event.raw_text or "").strip()
-            extra_urls = _extract_extra_urls(event)
-            combined_text = f"{text}\n{extra_urls}".strip() if extra_urls else text
-            if not combined_text:
-                return
-
-            payload = TrendingPayload(chat=str(title), text=combined_text, message_id=event.id)
-            b_summary = {"ca": None, "passed_b": False, "tracked": False}
-
+        async def on_msg(event):
+            urls = " ".join(str(getattr(ent, "url")) for ent in (getattr(event.message, "entities", None) or []) if getattr(ent, "url", None))
+            text = f"{(event.raw_text or '').strip()}\n{urls}".strip()
+            if not text: return
+            payload = TrendingPayload(chat=str(title), text=text, message_id=event.id)
             try:
-                if use_http:
-                    resp = await http.post(ingest_url, json=payload.model_dump())
-                    ok = 200 <= resp.status_code < 300
-                    b_summary = {"c
+                if Config.ENGINE_B_URL:
+                    resp = await http.post(f"{Config.ENGINE_B_URL}/ingest/trending", json=payload.model_dump())
+                    data = resp.json() if resp.status_code < 300 else {}
+                    b_sum = {"ca": data.get("ca"), "passed_b": 200 <= resp.status_code < 300, "tracked": 200 <= resp.status_code < 300}
+                else:
+                    res = await process_trending(payload)
+                    b_sum = {"ca": res.get("ca"), "passed_b": bool(res.get("passed_b", True)), "tracked": True}
+            except Exception as exc:
+                print(f"[{Config.SYSTEM_NAME} | Engine A] Ingest error: {exc!r}"); return
+            ca = b_sum.get("ca") or next((m for m in SOL_CA_RE.findall(text) if m not in SYS_PROGS), None)
+            if not ca: return
+            key = f"{ca}:{event.id}"
+            if key in seen_s: return
+            if len(seen_q) == seen_q.maxlen: seen_s.discard(seen_q.popleft())
+            seen_q.append(key); seen_s.add(key)
+            t = asyncio.create_task(pipeline(ca, text, {"ca": ca, "passed_b": b_sum["passed_b"]}, event.id))
+            tasks.add(t); t.add_done_callback(tasks.discard)
+        try: await client.run_until_disconnected()
+        finally:
+            if tasks: await asyncio.gather(*tasks, return_exceptions=True)
+            await client.disconnect()
+
+async def main() -> None:
+    server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=Config.PORT, log_level="info"))
+    done, pending = await asyncio.wait([asyncio.create_task(server.serve()), asyncio.create_task(run_engine_a())], return_when=asyncio.FIRST_EXCEPTION)
+    for t in pending: t.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+    for t in done:
+        if t.exception(): raise t.exception()
+
+if __name__ == "__main__":
+    asyncio.run(main())
+    
