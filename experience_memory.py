@@ -4,12 +4,12 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List
 
-MEMORY_PATH = Path(__file__).resolve().parent / "experience_memory.json"
+BASE_DIR = Path(__file__).resolve().parent
+MEMORY_PATH = BASE_DIR / "experience_memory.json"
 MAX_LESSONS = 60
 
 
 def load_lessons() -> List[Dict[str, Any]]:
-    """Safely load saved lessons from disk."""
     if not MEMORY_PATH.exists():
         return []
     try:
@@ -22,7 +22,6 @@ def load_lessons() -> List[Dict[str, Any]]:
 
 
 def format_lessons_for_prompt(limit: int = 8) -> str:
-    """Return a compact text block of recent lessons for Engine C's prompt."""
     lessons = load_lessons()[-limit:]
     if not lessons:
         return "No prior lessons logged yet."
@@ -44,10 +43,7 @@ def format_lessons_for_prompt(limit: int = 8) -> str:
 
 
 def save_lesson(c_result: Dict[str, Any]) -> None:
-    """Atomically append a new lesson from Engine C so restarts never corrupt JSON."""
-    if not isinstance(c_result, dict):
-        return
-    if c_result.get("source") != "freeai":
+    if not isinstance(c_result, dict) or c_result.get("source") != "freeai":
         return
 
     note = str(c_result.get("experience_note") or "").strip()
